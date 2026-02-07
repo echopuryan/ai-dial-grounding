@@ -62,7 +62,13 @@ USER_PROMPT = """## RAG CONTEXT:
 #TODO:
 # 1. Create AzureChatOpenAI client
 # 2. Create UserClient
-
+asureChatOpenAIClient = AzureChatOpenAI(
+    azure_endpoint=DIAL_URL,
+    azure_deployment="gpt-35-turbo",
+    azure_ad_token=SecretStr(API_KEY),
+    api_version=""
+)
+user_client = UserClient()
 
 #TODO:
 # Now we need to create pydentic models that will be user for search and their JSON schema will be passed to LLM by
@@ -75,46 +81,75 @@ USER_PROMPT = """## RAG CONTEXT:
 # 3. Create SearchRequests, extends pydentic BaseModel and has such fields:
 #       - search_request_parameters, list of SearchRequest, by default empty list
 
+class SearchField(StrEnum):
+    NAME = "name"
+    SURNAME = "surname"
+    EMAIL = "email"
+
+
+class SearchRequest(BaseModel):
+    search_field: SearchField = Field(description="Search field")
+    search_value: str = Field(description="Search value. Sample: Adam.")
+
+
+class SearchRequests(BaseModel):
+    search_request_parameters: list[SearchRequest] = Field(
+        description="List of search parameters to execute",
+        default_factory=list
+    )
+
 
 def retrieve_context(user_question: str) -> list[dict[str, Any]]:
     """Extract search parameters from user query and retrieve matching users."""
-    #TODO:
-    # 1. Create PydanticOutputParser with `pydantic_object=SearchRequests` as `parser`
-    # 2. Create messages array with:
-    #       - use SystemMessagePromptTemplate and from template generate system message from QUERY_ANALYSIS_PROMPT
-    #       - user message
-    # 3. Generate `prompt`: `ChatPromptTemplate.from_messages(messages=messages).partial(format_instructions=parser.get_format_instructions())`
-    # 4. Invoke it: `(prompt | llm_client | parser).invoke({})` as `search_requests: SearchRequests` (you are using LCEL)
-    # 5. If `search_requests` has `search_request_parameters`:
-    #       - create `requests_dict`
-    #       - iterate through searched parameters and:
-    #           - add to `requests_dict` the `search_request.search_field.value` as key and `search_request.search_value` as value
-    #       - print `requests_dict`
-    #       - search users (**requests_dict) with `user_client`
-    #       - return users that you found
-    # 6. Otherwise print 'No specific search parameters found!' and return empty array
-    raise NotImplementedError
+    parser = PydanticOutputParser(pydantic_object=SearchRequests)
+    messages = [
+        SystemMessagePromptTemplate.from_template(QUERY_ANALYSIS_PROMPT).format_messages(),
+        HumanMessage(content=user_question)
+    ]
+    prompt = ChatPromptTemplate.from_messages(messages=messages).partial(format_instructions=parser.get_format_instructions())
+    search_requests: SearchRequests = (prompt | asureChatOpenAIClient | parser).invoke({})
+    if search_requests.search_request_parameters:
+        requests_dict = {search_request.search_field.value: search_request.search_value for search_request in search_requests.search_request_parameters}
+        print(f"🔍 Search parameters extracted: {requests_dict}")
+        users = user_client.search_users(**requests_dict)
+        return users
+    else:
+        print("No specific search parameters found!")
+        return []
 
 
 def augment_prompt(user_question: str, context: list[dict[str, Any]]) -> str:
     """Combine user query with retrieved context into a formatted prompt."""
+    
+    context_str = "\n\n".join([f"User:\n  {key}: {value}" for user in context for key, value in user.items()])
+    augment_prompt = USER_PROMPT.format(context=context_str, query=user_question)
+
+    print("\n--- Augmented Prompt ---")
+    print(augment_prompt)
+    return augment_prompt
+    
     #TODO:
     # 1. Prepare context from users JSONs in the same way as in `no_grounding.py` `join_context` method (collect as one string)
     # 2. Make augmentation for USER_PROMPT
     # 3. print augmented prompt
     # 3. return augmented prompt
-    raise NotImplementedError
 
 
 def generate_answer(augmented_prompt: str) -> str:
     """Generate final answer using the augmented prompt."""
+    message_array = [
+        SystemMessage(content=SYSTEM_PROMPT),
+        HumanMessage(content=augmented_prompt)
+    ]
+    response = asureChatOpenAIClient.invoke(message_array)
+    return response.content
+
     #TODO:
     # 1. Create messages array with:
     #       - SYSTEM_PROMPT
     #       - augmented_prompt
     # 2. Generate response, use invoke method with llm_client
     # 3. Return response content
-    raise NotImplementedError
 
 
 def main():
@@ -132,7 +167,21 @@ def main():
     #       - make augmentation
     #       - generate answer with augmented prompt
     # 5. Otherwise print `No relevant information found`
-    raise NotImplementedError
+    while True:
+        user_question = input("> ").strip()
+        if user_question.lower() in ['quit', 'exit']:
+            break
+
+        print("\n--- Retrieving context from User Service ---")
+        context = retrieve_context(user_question)
+        if context:
+            print("\n--- Generating answer ---")
+            augmented_prompt = augment_prompt(user_question, context)
+            answer = generate_answer(augmented_prompt)
+            print("\n--- Answer ---")
+            print(answer)
+        else:
+            print("No users found matching the search criteria.")
 
 
 if __name__ == "__main__":
